@@ -1,0 +1,12 @@
+opencv-python-headless>=4.8
+numpy>=1.24
+scikit-learn>=1.3
+joblib>=1.3
+
+# Added for the pretrained-CNN-embedding feature block (embedding.py).
+# CPU-only build is enough — no fine-tuning happens, so no GPU is needed.
+# If you only ever train/run with --no_embedding, you can skip these two
+# and everything (features.py, train.py --no_embedding, predict.py on a
+# hand-only model) still works with just the four packages above.
+torch>=2.2
+torchvision>=0.17

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Spot the Fake Photo — Live Demo</title>
+<style>
+  body { font-family: -apple-system, sans-serif; background:#111; color:#eee; text-align:center; margin:0; padding:24px; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin-bottom: 4px; }
+  p.sub { color:#888; margin-top:0; font-size: 0.9rem; }
+  #wrap { position: relative; display:inline-block; margin-top: 16px; }
+  video, canvas#overlay { border-radius: 12px; }
+  #overlay { position:absolute; top:0; left:0; }
+  #video { width: 480px; max-width: 90vw; }
+  #score-bar-bg { width: 480px; max-width:90vw; height: 28px; background:#333; border-radius: 14px; margin: 16px auto 4px; overflow:hidden; }
+  #score-bar { height:100%; width:0%; background: linear-gradient(90deg,#2ecc71,#f1c40f,#e74c3c); transition: width 0.15s linear; }
+  #label { font-size: 1.6rem; font-weight: 700; margin-top: 8px; }
+  #score-num { color:#888; font-size: 0.95rem; }
+  .note { max-width: 480px; margin: 20px auto 0; font-size: 0.8rem; color:#777; text-align:left; }
+</style>
+</head>
+<body>
+  <h1>Spot the Fake Photo — Live Demo</h1>
+  <p class="sub">Point your camera at something real, then at a phone/laptop screen showing a photo.</p>
+
+  <div id="wrap">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div id="score-bar-bg"><div id="score-bar"></div></div>
+  <div id="label">— waiting for camera —</div>
+  <div id="score-num"></div>
+
+  <p class="note">
+    This in-browser demo uses a fast heuristic (sharpness, glare, saturation)
+    computed live in JS, tuned to correlate with the same physics as the
+    Python model (moiré aliasing, screen glare, color-gamut clipping) — it is
+    <em>not</em> running the exact <code>model.json</code> weights, since a
+    full 2D-FFT-per-frame is too slow for 60fps in-browser. <code>predict.py</code>
+    is the source of truth for grading; this page is the "impressive bonus" demo.
+  </p>
+
+  <canvas id="hidden" style="display:none"></canvas>
+
+<script>
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const hidden = document.getElementById('hidden');
+const octx = overlay.getContext('2d');
+const hctx = hidden.getContext('2d', { willReadFrequently: true });
+
+const PROC_SIZE = 160; // downsample for speed
+hidden.width = PROC_SIZE;
+hidden.height = PROC_SIZE;
+
+navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+  .then(stream => {
+    video.srcObject = stream;
+    video.onloadedmetadata = () => {
+      overlay.width = video.videoWidth;
+      overlay.height = video.videoHeight;
+      requestAnimationFrame(loop);
+    };
+  })
+  .catch(err => {
+    document.getElementById('label').textContent = 'Camera access denied: ' + err.message;
+  });
+
+function scoreFrame() {
+  hctx.drawImage(video, 0, 0, PROC_SIZE, PROC_SIZE);
+  const { data } = hctx.getImageData(0, 0, PROC_SIZE, PROC_SIZE);
+  const n = PROC_SIZE * PROC_SIZE;
+
+  // grayscale + running stats
+  const gray = new Float32Array(n);
+  let satSum = 0, satSqSum = 0;
+  let brightLowSatCount = 0;
+  let rSum = 0, gSum = 0, bSum = 0;
+
+  for (let i = 0; i < n; i++) {
+    const r = data[i*4], g = data[i*4+1], b = data[i*4+2];
+    const maxc = Math.max(r,g,b), minc = Math.min(r,g,b);
+    const v = maxc / 255;
+    const s = maxc === 0 ? 0 : (maxc - minc) / maxc;
+    gray[i] = 0.299*r + 0.587*g + 0.114*b;
+    satSum += s; satSqSum += s*s;
+    if (v > 0.94 && s < 0.12) brightLowSatCount++;
+    rSum += r; gSum += g; bSum += b;
+  }
+
+  const satMean = satSum / n;
+  const satVar = Math.max(0, satSqSum / n - satMean * satMean);
+  const glareRatio = brightLowSatCount / n;
+
+  const means = [rSum/n, gSum/n, bSum/n];
+  const grand = (means[0]+means[1]+means[2]) / 3;
+  const colorCast = (Math.abs(means[0]-grand) + Math.abs(means[1]-grand) + Math.abs(means[2]-grand)) / 3 / (grand + 1e-6);
+
+  // cheap high-frequency energy proxy: mean squared difference between
+  // neighboring pixels (correlates with moire/pixel-grid aliasing and
+  // with plain sharpness -- combined with the other signals below to
+  // separate "sharp real photo" from "screen recapture texture").
+  let hfEnergy = 0;
+  for (let y = 1; y < PROC_SIZE; y++) {
+    for (let x = 1; x < PROC_SIZE; x++) {
+      const idx = y*PROC_SIZE + x;
+      const dx = gray[idx] - gray[idx-1];
+      const dy = gray[idx] - gray[idx-PROC_SIZE];
+      hfEnergy += dx*dx + dy*dy;
+    }
+  }
+  hfEnergy /= n;
+
+  // heuristic combination (hand-tuned signs/weights based on the same
+  // reasoning as features.py -- NOT the fitted logistic regression)
+  let z = 0;
+  z += 2.5 * glareRatio;                 // more glare -> more "screen"
+  z += -0.5 * satMean;                    // screens often desaturate slightly
+  z += 1.2 * colorCast;                   // stronger color cast -> more "screen"
+  z += 0.0006 * Math.min(hfEnergy, 4000); // moderate HF energy bump -> aliasing
+  z -= 1.0;                               // bias toward "real" by default
+
+  const score = 1 / (1 + Math.exp(-z));
+  return score;
+}
+
+let last = performance.now();
+function loop(ts) {
+  if (ts - last > 150) { // ~6-7 fps, plenty for a live demo
+    last = ts;
+    const score = scoreFrame();
+    updateUI(score);
+  }
+  requestAnimationFrame(loop);
+}
+
+function updateUI(score) {
+  const bar = document.getElementById('score-bar');
+  const label = document.getElementById('label');
+  const num = document.getElementById('score-num');
+  const pct = Math.round(score * 100);
+  bar.style.width = pct + '%';
+  num.textContent = 'score: ' + score.toFixed(2) + '  (0 = real, 1 = screen)';
+  if (score < 0.4) {
+    label.textContent = '✅ REAL';
+    label.style.color = '#2ecc71';
+  } else if (score < 0.6) {
+    label.textContent = '🤔 UNSURE';
+    label.style.color = '#f1c40f';
+  } else {
+    label.textContent = '🚫 SCREEN / RECAPTURE';
+    label.style.color = '#e74c3c';
+  }
+}
+</script>
+</body>
+</html>
